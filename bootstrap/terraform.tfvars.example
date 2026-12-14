@@ -1,0 +1,2 @@
+state_bucket_name   = "<globally-unique-state-bucket-name>"
+admin_principal_arn = "arn:aws:iam::<account-id>:user/<iam-username>"

@@ -1,0 +1,10 @@
+.terraform/
+*.tfstate
+*.tfstate.backup
+*.tfplan
+crash.log
+backend.hcl
+terraform.tfvars
+bootstrap/terraform.tfvars
+bootstrap/terraform.tfstate*
+bootstrap/.terraform/
