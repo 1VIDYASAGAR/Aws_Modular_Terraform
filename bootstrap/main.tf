@@ -204,6 +204,24 @@ data "aws_iam_policy_document" "deploy_permissions" {
       ]
     }
   }
+
+  statement {
+    sid    = "CloudWatchDashboards"
+    effect = "Allow"
+    actions = [
+      "cloudwatch:DeleteDashboards",
+      "cloudwatch:GetDashboard",
+      "cloudwatch:PutDashboard"
+    ]
+    resources = ["arn:aws:cloudwatch::${data.aws_caller_identity.current.account_id}:dashboard/uc02-*"]
+  }
+
+  statement {
+    sid       = "CloudWatchListDashboards"
+    effect    = "Allow"
+    actions   = ["cloudwatch:ListDashboards"]
+    resources = ["*"]
+  }
 }
 
 resource "aws_iam_role_policy" "deploy" {
