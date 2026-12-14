@@ -1,0 +1,195 @@
+name: Terraform CI/CD
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target workspace environment
+        required: true
+        default: dev
+        type: choice
+        options:
+          - dev
+          - test
+          - prod
+      action:
+        description: Pipeline action
+        required: true
+        default: plan
+        type: choice
+        options:
+          - plan
+          - apply
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Format and Validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.16.1"
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+
+      - name: Bootstrap Init and Validate
+        run: |
+          terraform -chdir=bootstrap init -backend=false
+          terraform -chdir=bootstrap validate
+
+      - name: Root Init and Validate
+        run: |
+          terraform init -backend=false
+          terraform validate
+
+  plan:
+    name: Plan and Store Artifact
+    needs: validate
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.check_secrets.outputs.configured }}
+      environment: ${{ steps.set_env.outputs.target_env }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine target environment
+        id: set_env
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "target_env=${{ github.event.inputs.environment }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "target_env=dev" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check AWS Secrets Configuration
+        id: check_secrets
+        env:
+          AWS_KEY: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+          ROLE_ARN: ${{ secrets.TF_DEPLOY_ROLE_ARN }}
+        run: |
+          if [ -n "$AWS_KEY" ] && [ -n "$AWS_SECRET" ] && [ -n "$STATE_BUCKET" ] && [ -n "$ROLE_ARN" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "GitHub AWS secrets not set; skipping remote plan."
+          fi
+
+      - name: Configure AWS Credentials
+        if: steps.check_secrets.outputs.configured == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-south-1
+
+      - name: Setup Terraform
+        if: steps.check_secrets.outputs.configured == 'true'
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.16.1"
+
+      - name: Generate Backend and Tfvars Config
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+          ROLE_ARN: ${{ secrets.TF_DEPLOY_ROLE_ARN }}
+        run: |
+          cat <<EOF > backend.hcl
+          bucket         = "$STATE_BUCKET"
+          key            = "uc02/terraform.tfstate"
+          region         = "ap-south-1"
+          dynamodb_table = "uc02-terraform-locks"
+          encrypt        = true
+          assume_role = {
+            role_arn = "$ROLE_ARN"
+          }
+          EOF
+          echo "deploy_role_arn = \"$ROLE_ARN\"" > terraform.tfvars
+
+      - name: Terraform Init and Plan
+        if: steps.check_secrets.outputs.configured == 'true'
+        run: |
+          ENV="${{ steps.set_env.outputs.target_env }}"
+          terraform init -backend-config=backend.hcl -input=false
+          terraform workspace select "$ENV" || terraform workspace new "$ENV"
+          terraform plan -var-file="envs/${ENV}.tfvars" -out="${ENV}.tfplan" -input=false
+
+      - name: Upload Plan Artifact
+        if: steps.check_secrets.outputs.configured == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ steps.set_env.outputs.target_env }}-${{ github.run_number }}
+          path: ${{ steps.set_env.outputs.target_env }}.tfplan
+          retention-days: 7
+
+  deploy:
+    name: Deploy with Approval
+    needs: plan
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'apply' && needs.plan.outputs.configured == 'true'
+    runs-on: ubuntu-latest
+    environment: ${{ needs.plan.outputs.environment }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-south-1
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.16.1"
+
+      - name: Generate Backend and Tfvars Config
+        env:
+          STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+          ROLE_ARN: ${{ secrets.TF_DEPLOY_ROLE_ARN }}
+        run: |
+          cat <<EOF > backend.hcl
+          bucket         = "$STATE_BUCKET"
+          key            = "uc02/terraform.tfstate"
+          region         = "ap-south-1"
+          dynamodb_table = "uc02-terraform-locks"
+          encrypt        = true
+          assume_role = {
+            role_arn = "$ROLE_ARN"
+          }
+          EOF
+          echo "deploy_role_arn = \"$ROLE_ARN\"" > terraform.tfvars
+
+      - name: Terraform Init
+        run: |
+          ENV="${{ needs.plan.outputs.environment }}"
+          terraform init -backend-config=backend.hcl -input=false
+          terraform workspace select "$ENV"
+
+      - name: Download Plan Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ needs.plan.outputs.environment }}-${{ github.run_number }}
+
+      - name: Terraform Apply
+        run: |
+          ENV="${{ needs.plan.outputs.environment }}"
+          terraform apply -input=false "${ENV}.tfplan"
